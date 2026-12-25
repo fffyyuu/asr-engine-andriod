@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/">
+        <!-- 预留资源文件位置，如需要图标可在此添加 -->
+    </qresource>
+</RCC>

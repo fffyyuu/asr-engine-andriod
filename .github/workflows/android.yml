@@ -1,0 +1,81 @@
+name: Build ASR APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1" "ndk;25.1.8937393"
+
+      - name: Fetch sherpa-onnx prebuilt (v1.12.26, Android arm64-v8a)
+        run: |
+          set -e
+          mkdir -p third_party/sherpa-onnx/android-arm64-v8a
+          curl -fL --retry 3 -o /tmp/sherpa-onnx-android.tar.bz2 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.26/sherpa-onnx-v1.12.26-android.tar.bz2"
+          tar -xjf /tmp/sherpa-onnx-android.tar.bz2 -C third_party/sherpa-onnx/android-arm64-v8a
+          ls -l third_party/sherpa-onnx/android-arm64-v8a/jniLibs/arm64-v8a
+          test -f third_party/sherpa-onnx/android-arm64-v8a/jniLibs/arm64-v8a/libsherpa-onnx-c-api.so
+          test -f third_party/sherpa-onnx/android-arm64-v8a/jniLibs/arm64-v8a/libonnxruntime.so
+
+      - name: Fetch sherpa-onnx C API header
+        run: |
+          set -e
+          mkdir -p third_party/sherpa-onnx/windows-x64/include/sherpa-onnx/c-api
+          curl -fL --retry 3 -o third_party/sherpa-onnx/windows-x64/include/sherpa-onnx/c-api/c-api.h \
+            "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v1.12.26/sherpa-onnx/c-api/c-api.h"
+          wc -c third_party/sherpa-onnx/windows-x64/include/sherpa-onnx/c-api/c-api.h
+
+      - name: Copy prebuilt .so into app jniLibs
+        run: |
+          set -e
+          mkdir -p platforms/android_app/app/src/main/jniLibs/arm64-v8a
+          cp -v third_party/sherpa-onnx/android-arm64-v8a/jniLibs/arm64-v8a/*.so \
+                platforms/android_app/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Build debug APK (Gradle 8.2 via wrapper jar)
+        working-directory: platforms/android_app
+        run: |
+          java -Dorg.gradle.appname=gradlew \
+               -classpath gradle/wrapper/gradle-wrapper.jar \
+               org.gradle.wrapper.GradleWrapperMain assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK contents
+        run: |
+          set -e
+          APK=platforms/android_app/app/build/outputs/apk/debug/app-debug.apk
+          ls -lh "$APK"
+          for f in libasr_engine.so libsherpa-onnx-c-api.so libonnxruntime.so libc++_shared.so; do
+            if ! unzip -l "$APK" | grep -q "lib/arm64-v8a/$f"; then
+              echo "MISSING in APK: lib/arm64-v8a/$f"
+              exit 1
+            fi
+          done
+          echo "APK OK"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: asr-engine-debug-apk
+          path: platforms/android_app/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
