@@ -447,6 +447,18 @@ static std::vector<std::string> GetInputNames17(const Ort::Session& s) {
     }
     return names;
 }
+
+// ORT 1.17.1 的 Session 同样没有 GetOutputNames()，用 GetOutputNameAllocated 拼出来
+static std::vector<std::string> GetOutputNames17(const Ort::Session& s) {
+    std::vector<std::string> names;
+    Ort::AllocatorWithDefaultOptions alloc;
+    size_t n = s.GetOutputCount();
+    for (size_t i = 0; i < n; ++i) {
+        auto name = s.GetOutputNameAllocated(i, alloc);
+        names.emplace_back(name.get());
+    }
+    return names;
+}
 // ======================= ONNX Runtime 三张图推理 =======================
 struct Runtime {
     Ort::Env env;
@@ -486,8 +498,8 @@ struct Runtime {
         if (!SameNameSet(GetInputNames17(*s_past), past_in_names))
             throw std::runtime_error("decoder_with_past input names unexpected");
 
-        dec_out_names = s_dec->GetOutputNames();
-        past_out_names = s_past->GetOutputNames();
+        dec_out_names = GetOutputNames17(*s_dec);
+        past_out_names = GetOutputNames17(*s_past);
         for (size_t i = 0; i < dec_out_names.size(); ++i) dec_out_c.push_back(dec_out_names[i].c_str());
         for (size_t i = 0; i < past_out_names.size(); ++i) past_out_c.push_back(past_out_names[i].c_str());
         for (size_t i = 0; i < past_in_names.size(); ++i) past_in_c.push_back(past_in_names[i].c_str());
