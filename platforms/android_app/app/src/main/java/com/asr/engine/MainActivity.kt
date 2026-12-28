@@ -84,47 +84,49 @@ class MainActivity : ComponentActivity() {
             }
             override fun onFinished() {
                 val elapsedMs = System.currentTimeMillis() - recognitionStartTime
-                val finalText = recognizedTextState.value.trim()
+                // 关键：不能在本线程直接读 recognizedTextState。
+                // onSentenceResult 是 runOnUiThread 排队写入的，这里必须同样走 runOnUiThread，
+                // 由主线程 FIFO 保证先写后读，否则读到空串会跳过翻译。
                 runOnUiThread {
                     isProcessingState.value = false
                     statusTextState.value = "识别完成"
-                }
-
-                // 后台线程：识别结果含中文则自动翻译，翻译完再保存并弹统计
-                Thread {
-                    var translated = ""
-                    if (finalText.isNotEmpty() && containsChinese(finalText)) {
-                        runOnUiThread {
-                            isTranslatingState.value = true
-                            statusTextState.value = "翻译中（中→英）..."
-                        }
-                        try {
-                            translated = translateChineseToEnglish(finalText)
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                        runOnUiThread {
-                            isTranslatingState.value = false
-                            translatedTextState.value = translated
-                            statusTextState.value = if (translated.isNotEmpty()) {
-                                "识别完成 · 翻译完成"
-                            } else {
-                                "识别完成（翻译失败）"
-                            }
-                        }
+                    val finalText = recognizedTextState.value.trim()
+                    val needTranslate = finalText.isNotEmpty() && containsChinese(finalText)
+                    if (needTranslate) {
+                        isTranslatingState.value = true
+                        statusTextState.value = "翻译中（中→英）..."
                     } else {
-                        runOnUiThread {
-                            translatedTextState.value = ""
-                            if (finalText.isNotEmpty()) {
-                                statusTextState.value = "识别完成（非中文，跳过翻译）"
-                            }
+                        translatedTextState.value = ""
+                        if (finalText.isNotEmpty()) {
+                            statusTextState.value = "识别完成（非中文，跳过翻译）"
                         }
                     }
-                    val savedPath = saveRecognizedText(currentFileName, finalText, translated)
-                    runOnUiThread {
-                        showResultDialog(audioDurationSec, elapsedMs, savedPath)
-                    }
-                }.start()
+
+                    // 后台线程：含中文则自动翻译，翻译完再保存（含译文）并弹统计
+                    Thread {
+                        var translated = ""
+                        if (needTranslate) {
+                            try {
+                                translated = translateChineseToEnglish(finalText)
+                            } catch (e: Exception) {
+                                e.printStackTrace()
+                            }
+                            runOnUiThread {
+                                isTranslatingState.value = false
+                                translatedTextState.value = translated
+                                statusTextState.value = if (translated.isNotEmpty()) {
+                                    "识别完成 · 翻译完成"
+                                } else {
+                                    "识别完成（翻译失败）"
+                                }
+                            }
+                        }
+                        val savedPath = saveRecognizedText(currentFileName, finalText, translated)
+                        runOnUiThread {
+                            showResultDialog(audioDurationSec, elapsedMs, savedPath)
+                        }
+                    }.start()
+                }
             }
         })
 
