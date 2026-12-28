@@ -22,14 +22,13 @@ if(NOT EXISTS ${ONNXRUNTIME_LIBRARY})
     message(FATAL_ERROR "onnxruntime library not found: ${ONNXRUNTIME_LIBRARY}")
 endif()
 
-# core 层源码
+# ===== ASR 引擎 =====
 set(ASR_CORE_SOURCES
     ../../../core/src/engine.cpp
     ../../../core/src/model_manager.cpp
     ../../../core/src/wav_reader.cpp
 )
 
-# JNI 层
 set(ANDROID_JNI_SOURCES
     src/main/cpp/native-lib.cpp
 )
@@ -45,6 +44,32 @@ target_include_directories(asr_engine
 
 target_link_libraries(asr_engine
     ${SHERPA_ONNX_LIBRARY}
+    ${ONNXRUNTIME_LIBRARY}
+    android
+    log
+)
+
+# ===== OPUS-MT 翻译引擎（zh-en，与 ASR 共用同一个 libonnxruntime.so 1.17.1）=====
+# ORT 1.17.1 头文件（由 workflow 下载到 third_party/onnxruntime-1.17.1/include）
+set(ORT_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/onnxruntime-1.17.1/include")
+if(NOT EXISTS "${ORT_INCLUDE_DIR}/onnxruntime_cxx_api.h")
+    message(FATAL_ERROR "onnxruntime 1.17.1 headers not found: ${ORT_INCLUDE_DIR}")
+endif()
+
+set(MT_SOURCES
+    src/main/cpp/opus_mt.cpp
+    src/main/cpp/mt-lib.cpp
+)
+
+add_library(mt_engine SHARED ${MT_SOURCES})
+
+target_include_directories(mt_engine
+    PRIVATE
+        src/main/cpp
+        ${ORT_INCLUDE_DIR}
+)
+
+target_link_libraries(mt_engine
     ${ONNXRUNTIME_LIBRARY}
     android
     log

@@ -15,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.asr.engine.ui.theme.ASREngineTheme
 import java.io.DataInputStream
@@ -32,6 +33,12 @@ class MainActivity : ComponentActivity() {
     private val modelReadyState = mutableStateOf(false)
     private val initProgressState = mutableStateOf(0f)
     private val isInitializingState = mutableStateOf(false)
+	    // OPUS-MT 翻译（zh-en）
+    private val mtBridge = MTBridge()
+    @Volatile
+    private var mtAvailable = false
+    private val translatedTextState = mutableStateOf("")
+    private val isTranslatingState = mutableStateOf(false)
 
     // 识别统计
     private var audioDurationSec: Float = 0f
@@ -77,12 +84,47 @@ class MainActivity : ComponentActivity() {
             }
             override fun onFinished() {
                 val elapsedMs = System.currentTimeMillis() - recognitionStartTime
-                val savedPath = saveRecognizedText(currentFileName, recognizedTextState.value)
+                val finalText = recognizedTextState.value.trim()
                 runOnUiThread {
                     isProcessingState.value = false
                     statusTextState.value = "识别完成"
-                    showResultDialog(audioDurationSec, elapsedMs, savedPath)
                 }
+
+                // 后台线程：识别结果含中文则自动翻译，翻译完再保存并弹统计
+                Thread {
+                    var translated = ""
+                    if (finalText.isNotEmpty() && containsChinese(finalText)) {
+                        runOnUiThread {
+                            isTranslatingState.value = true
+                            statusTextState.value = "翻译中（中→英）..."
+                        }
+                        try {
+                            translated = translateChineseToEnglish(finalText)
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                        }
+                        runOnUiThread {
+                            isTranslatingState.value = false
+                            translatedTextState.value = translated
+                            statusTextState.value = if (translated.isNotEmpty()) {
+                                "识别完成 · 翻译完成"
+                            } else {
+                                "识别完成（翻译失败）"
+                            }
+                        }
+                    } else {
+                        runOnUiThread {
+                            translatedTextState.value = ""
+                            if (finalText.isNotEmpty()) {
+                                statusTextState.value = "识别完成（非中文，跳过翻译）"
+                            }
+                        }
+                    }
+                    val savedPath = saveRecognizedText(currentFileName, finalText, translated)
+                    runOnUiThread {
+                        showResultDialog(audioDurationSec, elapsedMs, savedPath)
+                    }
+                }.start()
             }
         })
 
@@ -101,11 +143,23 @@ class MainActivity : ComponentActivity() {
                         ASRScreen(
                             modelReady = modelReadyState.value,
                             isProcessing = isProcessingState.value,
+                            isTranslating = isTranslatingState.value,
                             statusText = statusTextState.value,
                             recognizedText = recognizedTextState.value,
+                            translatedText = translatedTextState.value,
                             onPickFile = { pickAudioFile() },
-                            onClear = { recognizedTextState.value = "" },
-                            onCopy = { copyToClipboard(recognizedTextState.value) },
+                            onClear = {
+                                recognizedTextState.value = ""
+                                translatedTextState.value = ""
+                            },
+                            onCopy = {
+                                copyToClipboard(
+                                    buildCopyText(
+                                        recognizedTextState.value,
+                                        translatedTextState.value
+                                    )
+                                )
+                            },
                             onSettings = { showSettingsDialog() }
                         )
                     }
@@ -173,6 +227,8 @@ class MainActivity : ComponentActivity() {
 
         isProcessingState.value = true
         recognizedTextState.value = ""
+        translatedTextState.value = ""
+        isTranslatingState.value = false
         statusTextState.value = "读取文件中..."
 
         Thread {
@@ -313,7 +369,47 @@ class MainActivity : ComponentActivity() {
         }
         return name
     }
+    /**
+     * 是否包含中文字符（用于决定是否走 zh-en 翻译）
+     */
+    private fun containsChinese(text: String): Boolean {
+        for (ch in text) {
+            if (ch.code in 0x4E00..0x9FFF) return true
+        }
+        return false
+    }
 
+    /**
+     * 用 OPUS-MT (zh-en) 把中文逐行翻译成英文，返回按行拼接的译文
+     * 首次调用会从 APK assets 加载模型（约 1~3 秒）
+     */
+    private fun translateChineseToEnglish(text: String): String {
+        val t0 = System.currentTimeMillis()
+        if (!mtAvailable) {
+            mtAvailable = mtBridge.initialize(assets, MTBridge.MODEL_ASSET_DIR)
+        }
+        if (!mtAvailable) return ""
+        android.util.Log.d("ASR_INIT", "MT ready, init=${System.currentTimeMillis() - t0}ms")
+        val sb = StringBuilder()
+        for (line in text.split('\n')) {
+            val s = line.trim()
+            if (s.isEmpty()) continue
+            val t = mtBridge.translate(s)
+            if (t.isNotEmpty()) {
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append(t)
+            }
+        }
+        android.util.Log.d(
+            "ASR_INIT",
+            "MT translate ${text.length} chars -> ${sb.length} chars in ${System.currentTimeMillis() - t0}ms"
+        )
+        return sb.toString()
+    }
+
+    private fun buildCopyText(text: String, translated: String): String {
+        return if (translated.isBlank()) text else "$text\n\n译文:\n$translated"
+    }
     private fun copyToClipboard(text: String) {
         val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
         val clip = android.content.ClipData.newPlainText("识别结果", text)
@@ -345,12 +441,20 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 将识别结果保存为同名 .txt 文件到 Download/ASREngine/
+     * 将识别结果（含译文）保存为同名 .txt 文件到 Download/ASREngine/
      */
-    private fun saveRecognizedText(originalFileName: String, text: String): String? {
-        if (text.isBlank()) return null
+    private fun saveRecognizedText(originalFileName: String, text: String, translated: String): String? {
+        if (text.isBlank() && translated.isBlank()) return null
         val baseName = originalFileName.substringBeforeLast(".", originalFileName)
         val outName = "$baseName.txt"
+        val content = buildString {
+            append(text)
+            if (translated.isNotBlank()) {
+                append("\n\n[译文 中→英]\n")
+                append(translated)
+            }
+            append("\n")
+        }
         return try {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 // Android 10+: 使用 MediaStore
@@ -362,7 +466,7 @@ class MainActivity : ComponentActivity() {
                 val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 uri?.let {
                     contentResolver.openOutputStream(it)?.use { out ->
-                        out.write(text.toByteArray(Charsets.UTF_8))
+                        out.write(content.toByteArray(Charsets.UTF_8))
                     }
                     "Download/ASREngine/$outName"
                 }
@@ -371,7 +475,7 @@ class MainActivity : ComponentActivity() {
                 val dir = java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "ASREngine")
                 if (!dir.exists()) dir.mkdirs()
                 val file = java.io.File(dir, outName)
-                file.writeText(text, Charsets.UTF_8)
+                file.writeText(content, Charsets.UTF_8)
                 file.absolutePath
             }
         } catch (e: Exception) {
@@ -452,6 +556,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         bridge.destroy()
+        mtBridge.destroy()
     }
 }
 
@@ -495,8 +600,10 @@ fun InitProgressScreen(
 fun ASRScreen(
     modelReady: Boolean,
     isProcessing: Boolean,
+    isTranslating: Boolean,
     statusText: String,
     recognizedText: String,
+    translatedText: String,
     onPickFile: () -> Unit,
     onClear: () -> Unit,
     onCopy: () -> Unit,
@@ -534,7 +641,7 @@ fun ASRScreen(
             colors = CardDefaults.cardColors(
                 containerColor = when {
                     !modelReady -> MaterialTheme.colorScheme.errorContainer
-                    isProcessing -> MaterialTheme.colorScheme.primaryContainer
+                    isProcessing || isTranslating -> MaterialTheme.colorScheme.primaryContainer
                     else -> MaterialTheme.colorScheme.secondaryContainer
                 }
             )
@@ -542,7 +649,7 @@ fun ASRScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp),
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -551,7 +658,7 @@ fun ASRScreen(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Medium
                 )
-                if (isProcessing) {
+                if (isProcessing || isTranslating) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(24.dp),
                         strokeWidth = 2.dp
@@ -560,37 +667,98 @@ fun ASRScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
-        // 结果显示区
+        // 原文卡片
         Card(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
         ) {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(16.dp)
+                    .padding(12.dp)
             ) {
-                if (recognizedText.isEmpty()) {
-                    Text(
-                        text = "识别结果将显示在这里...",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.align(Alignment.Center)
-                    )
-                } else {
-                    Text(
-                        text = recognizedText,
-                        modifier = Modifier.verticalScroll(rememberScrollState()),
-                        style = MaterialTheme.typography.bodyLarge
-                    )
+                Text(
+                    text = "原文",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) {
+                    if (recognizedText.isEmpty()) {
+                        Text(
+                            text = "识别结果将显示在这里...",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    } else {
+                        Text(
+                            text = recognizedText,
+                            modifier = Modifier.verticalScroll(rememberScrollState()),
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                    }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // 译文卡片（OPUS-MT zh-en）
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(12.dp)
+            ) {
+                Text(
+                    text = "译文（中→英）",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) {
+                    when {
+                        isTranslating -> Text(
+                            text = "翻译中，请稍候...",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                        translatedText.isEmpty() -> Text(
+                            text = "识别出中文后自动翻译为英文",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                        else -> Text(
+                            text = translatedText,
+                            modifier = Modifier.verticalScroll(rememberScrollState()),
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
 
         // 控制按钮
         Row(
@@ -599,14 +767,14 @@ fun ASRScreen(
         ) {
             Button(
                 onClick = onClear,
-                enabled = recognizedText.isNotEmpty() && !isProcessing
+                enabled = (recognizedText.isNotEmpty() || translatedText.isNotEmpty()) && !isProcessing && !isTranslating
             ) {
                 Text("清空")
             }
 
             Button(
                 onClick = onPickFile,
-                enabled = modelReady && !isProcessing,
+                enabled = modelReady && !isProcessing && !isTranslating,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary
                 )
@@ -616,7 +784,7 @@ fun ASRScreen(
 
             Button(
                 onClick = onCopy,
-                enabled = recognizedText.isNotEmpty() && !isProcessing
+                enabled = (recognizedText.isNotEmpty() || translatedText.isNotEmpty()) && !isProcessing && !isTranslating
             ) {
                 Text("复制")
             }

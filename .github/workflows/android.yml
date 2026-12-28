@@ -66,6 +66,17 @@ jobs:
             "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v1.12.26/sherpa-onnx/c-api/c-api.h"
           wc -c third_party/sherpa-onnx/windows-x64/include/sherpa-onnx/c-api/c-api.h
 
+      - name: Fetch ONNX Runtime 1.17.1 headers (for OPUS-MT, same version as bundled libonnxruntime.so)
+        run: |
+          set -e
+          mkdir -p third_party/onnxruntime-1.17.1/include
+          for f in onnxruntime_c_api.h onnxruntime_cxx_api.h onnxruntime_cxx_inline.h onnxruntime_float16.h; do
+            curl -fL --retry 3 -o "third_party/onnxruntime-1.17.1/include/$f" \
+              "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.17.1/include/onnxruntime/core/session/$f"
+          done
+          ls -l third_party/onnxruntime-1.17.1/include
+          grep -n "^#define ORT_API_VERSION" third_party/onnxruntime-1.17.1/include/onnxruntime_c_api.h
+
       - name: Copy prebuilt .so into app jniLibs
         run: |
           set -e
@@ -85,9 +96,15 @@ jobs:
           set -e
           APK=platforms/android_app/app/build/outputs/apk/debug/app-debug.apk
           ls -lh "$APK"
-          for f in libasr_engine.so libsherpa-onnx-c-api.so libonnxruntime.so libc++_shared.so; do
+          for f in libasr_engine.so libmt_engine.so libsherpa-onnx-c-api.so libonnxruntime.so libc++_shared.so; do
             if ! unzip -l "$APK" | grep -q "lib/arm64-v8a/$f"; then
               echo "MISSING in APK: lib/arm64-v8a/$f"
+              exit 1
+            fi
+          done
+          for m in tokenizer.bin embed_int8.bin embed_scale.bin encoder_model_int8.onnx decoder_model_int8.onnx decoder_with_past_model_int8.onnx; do
+            if ! unzip -l "$APK" | grep -q "assets/opus_models/zh-en/$m"; then
+              echo "MISSING in APK: assets/opus_models/zh-en/$m"
               exit 1
             fi
           done
