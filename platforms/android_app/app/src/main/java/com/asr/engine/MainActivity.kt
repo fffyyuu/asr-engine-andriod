@@ -33,12 +33,16 @@ class MainActivity : ComponentActivity() {
     private val modelReadyState = mutableStateOf(false)
     private val initProgressState = mutableStateOf(0f)
     private val isInitializingState = mutableStateOf(false)
-	    // OPUS-MT 翻译（zh-en）
-    private val mtBridge = MTBridge()
+    // OPUS-MT 翻译（zh-en + en-zh 两个方向各一个实例，按识别文本自动选方向）
+    private val mtZhEn = MTBridge()
+    private val mtEnZh = MTBridge()
     @Volatile
-    private var mtAvailable = false
+    private var mtZhEnAvailable = false
+    @Volatile
+    private var mtEnZhAvailable = false
     private val translatedTextState = mutableStateOf("")
     private val isTranslatingState = mutableStateOf(false)
+    private val translationDirState = mutableStateOf("")   // 当前译文方向："中→英" / "英→中" / ""
 
     // 识别统计
     private var audioDurationSec: Float = 0f
@@ -91,23 +95,27 @@ class MainActivity : ComponentActivity() {
                     isProcessingState.value = false
                     statusTextState.value = "识别完成"
                     val finalText = recognizedTextState.value.trim()
-                    val needTranslate = finalText.isNotEmpty() && containsChinese(finalText)
-                    if (needTranslate) {
+                    // 自动识别语种决定翻译方向：含中文→中→英；否则含英文字母→英→中；其他跳过
+                    val direction = detectDirection(finalText)
+                    val dirLabel = directionLabel(direction)
+                    if (direction.isNotEmpty()) {
+                        translationDirState.value = dirLabel
                         isTranslatingState.value = true
-                        statusTextState.value = "翻译中（中→英）..."
+                        statusTextState.value = "翻译中（$dirLabel）..."
                     } else {
                         translatedTextState.value = ""
+                        translationDirState.value = ""
                         if (finalText.isNotEmpty()) {
-                            statusTextState.value = "识别完成（非中文，跳过翻译）"
+                            statusTextState.value = "识别完成（非中文或英文，跳过翻译）"
                         }
                     }
 
-                    // 后台线程：含中文则自动翻译，翻译完再保存（含译文）并弹统计
+                    // 后台线程：自动翻译，翻译完再保存（含译文）并弹统计
                     Thread {
                         var translated = ""
-                        if (needTranslate) {
+                        if (direction.isNotEmpty()) {
                             try {
-                                translated = translateChineseToEnglish(finalText)
+                                translated = translateText(finalText, direction)
                             } catch (e: Exception) {
                                 e.printStackTrace()
                             }
@@ -121,7 +129,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
-                        val savedPath = saveRecognizedText(currentFileName, finalText, translated)
+                        val savedPath = saveRecognizedText(currentFileName, finalText, translated, dirLabel)
                         runOnUiThread {
                             showResultDialog(audioDurationSec, elapsedMs, savedPath)
                         }
@@ -149,10 +157,12 @@ class MainActivity : ComponentActivity() {
                             statusText = statusTextState.value,
                             recognizedText = recognizedTextState.value,
                             translatedText = translatedTextState.value,
+                            translationDir = translationDirState.value,
                             onPickFile = { pickAudioFile() },
                             onClear = {
                                 recognizedTextState.value = ""
                                 translatedTextState.value = ""
+                                translationDirState.value = ""
                             },
                             onCopy = {
                                 copyToClipboard(
@@ -230,6 +240,7 @@ class MainActivity : ComponentActivity() {
         isProcessingState.value = true
         recognizedTextState.value = ""
         translatedTextState.value = ""
+        translationDirState.value = ""
         isTranslatingState.value = false
         statusTextState.value = "读取文件中..."
 
@@ -371,8 +382,9 @@ class MainActivity : ComponentActivity() {
         }
         return name
     }
+
     /**
-     * 是否包含中文字符（用于决定是否走 zh-en 翻译）
+     * 是否包含中文字符
      */
     private fun containsChinese(text: String): Boolean {
         for (ch in text) {
@@ -382,21 +394,54 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 用 OPUS-MT (zh-en) 把中文逐行翻译成英文，返回按行拼接的译文
-     * 首次调用会从 APK assets 加载模型（约 1~3 秒）
+     * 自动判断翻译方向：
+     *  - 含中文 → "zh-en"（中→英）
+     *  - 不含中文但含英文字母 → "en-zh"（英→中）
+     *  - 其他（纯数字/符号等）→ ""（不翻译）
      */
-    private fun translateChineseToEnglish(text: String): String {
-        val t0 = System.currentTimeMillis()
-        if (!mtAvailable) {
-            mtAvailable = mtBridge.initialize(assets, MTBridge.MODEL_ASSET_DIR)
+    private fun detectDirection(text: String): String {
+        if (text.isEmpty()) return ""
+        if (containsChinese(text)) return "zh-en"
+        for (ch in text) {
+            if (ch in 'A'..'Z' || ch in 'a'..'z') return "en-zh"
         }
-        if (!mtAvailable) return ""
-        android.util.Log.d("ASR_INIT", "MT ready, init=${System.currentTimeMillis() - t0}ms")
+        return ""
+    }
+
+    private fun directionLabel(direction: String): String = when (direction) {
+        "zh-en" -> "中→英"
+        "en-zh" -> "英→中"
+        else -> ""
+    }
+
+    /**
+     * 用 OPUS-MT 按 direction 逐行翻译，返回按行拼接的译文
+     * 每个方向首次使用时会从 APK assets 加载对应模型（约 1~3 秒）
+     */
+    private fun translateText(text: String, direction: String): String {
+        val t0 = System.currentTimeMillis()
+        val bridge: MTBridge
+        val ready: Boolean
+        if (direction == "en-zh") {
+            if (!mtEnZhAvailable) {
+                mtEnZhAvailable = mtEnZh.initialize(assets, MTBridge.MODEL_DIR_EN_ZH)
+            }
+            bridge = mtEnZh
+            ready = mtEnZhAvailable
+        } else {
+            if (!mtZhEnAvailable) {
+                mtZhEnAvailable = mtZhEn.initialize(assets, MTBridge.MODEL_DIR_ZH_EN)
+            }
+            bridge = mtZhEn
+            ready = mtZhEnAvailable
+        }
+        if (!ready) return ""
+        android.util.Log.d("ASR_INIT", "MT ready($direction), init=${System.currentTimeMillis() - t0}ms")
         val sb = StringBuilder()
         for (line in text.split('\n')) {
             val s = line.trim()
             if (s.isEmpty()) continue
-            val t = mtBridge.translate(s)
+            val t = bridge.translate(s)
             if (t.isNotEmpty()) {
                 if (sb.isNotEmpty()) sb.append('\n')
                 sb.append(t)
@@ -404,7 +449,7 @@ class MainActivity : ComponentActivity() {
         }
         android.util.Log.d(
             "ASR_INIT",
-            "MT translate ${text.length} chars -> ${sb.length} chars in ${System.currentTimeMillis() - t0}ms"
+            "MT translate($direction) ${text.length} chars -> ${sb.length} chars in ${System.currentTimeMillis() - t0}ms"
         )
         return sb.toString()
     }
@@ -445,14 +490,14 @@ class MainActivity : ComponentActivity() {
     /**
      * 将识别结果（含译文）保存为同名 .txt 文件到 Download/ASREngine/
      */
-    private fun saveRecognizedText(originalFileName: String, text: String, translated: String): String? {
+    private fun saveRecognizedText(originalFileName: String, text: String, translated: String, dirLabel: String = "中→英"): String? {
         if (text.isBlank() && translated.isBlank()) return null
         val baseName = originalFileName.substringBeforeLast(".", originalFileName)
         val outName = "$baseName.txt"
         val content = buildString {
             append(text)
             if (translated.isNotBlank()) {
-                append("\n\n[译文 中→英]\n")
+                append("\n\n[译文 $dirLabel]\n")
                 append(translated)
             }
             append("\n")
@@ -558,7 +603,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         bridge.destroy()
-        mtBridge.destroy()
+        mtZhEn.destroy()
+        mtEnZh.destroy()
     }
 }
 
@@ -606,6 +652,7 @@ fun ASRScreen(
     statusText: String,
     recognizedText: String,
     translatedText: String,
+    translationDir: String,
     onPickFile: () -> Unit,
     onClear: () -> Unit,
     onCopy: () -> Unit,
@@ -713,7 +760,7 @@ fun ASRScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // 译文卡片（OPUS-MT zh-en）
+        // 译文卡片（OPUS-MT zh-en / en-zh）
         Card(
             modifier = Modifier
                 .fillMaxWidth()
@@ -725,7 +772,7 @@ fun ASRScreen(
                     .padding(12.dp)
             ) {
                 Text(
-                    text = "译文（中→英）",
+                    text = if (translationDir.isEmpty()) "译文（中↔英）" else "译文（$translationDir）",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -744,7 +791,7 @@ fun ASRScreen(
                             modifier = Modifier.align(Alignment.Center)
                         )
                         translatedText.isEmpty() -> Text(
-                            text = "识别出中文后自动翻译为英文",
+                            text = "识别出中文或英文后自动翻译",
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,

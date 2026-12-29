@@ -102,11 +102,13 @@ jobs:
               exit 1
             fi
           done
-          for m in tokenizer.bin embed_int8.bin embed_scale.bin encoder_model_int8.onnx decoder_model_int8.onnx decoder_with_past_model_int8.onnx; do
-            if ! unzip -l "$APK" | grep -q "assets/opus_models/zh-en/$m"; then
-              echo "MISSING in APK: assets/opus_models/zh-en/$m"
-              exit 1
-            fi
+          for dir in zh-en en-zh; do
+            for m in tokenizer.bin embed_int8.bin embed_scale.bin encoder_model_int8.onnx decoder_model_int8.onnx decoder_with_past_model_int8.onnx; do
+              if ! unzip -l "$APK" | grep -q "assets/opus_models/$dir/$m"; then
+                echo "MISSING in APK: assets/opus_models/$dir/$m"
+                exit 1
+              fi
+            done
           done
           echo "APK OK"
 
