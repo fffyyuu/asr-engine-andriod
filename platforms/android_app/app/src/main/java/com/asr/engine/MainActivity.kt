@@ -451,7 +451,43 @@ class MainActivity : ComponentActivity() {
             "ASR_INIT",
             "MT translate($direction) ${text.length} chars -> ${sb.length} chars in ${System.currentTimeMillis() - t0}ms"
         )
-        return sb.toString()
+        // 英译中：清理 SentencePiece 词边界留下的空格 + 标点全角化
+        return if (direction == "en-zh") normalizeChinese(sb.toString()) else sb.toString()
+    }
+
+    private fun isCjk(c: Char): Boolean {
+        val v = c.code
+        return v in 0x4E00..0x9FFF || v in 0x3400..0x4DBF ||
+                v in 0x3000..0x303F || v in 0xFF00..0xFFEF
+    }
+
+    /**
+     * 英译中结果后处理：
+     *  1) 两个中文字符之间的空格删掉（SentencePiece ▁ 残留），中英混排之间的空格保留
+     *  2) 中文上下文里的半角标点 , . ; : ? ! 转成全角
+     */
+    private fun normalizeChinese(text: String): String {
+        if (text.isEmpty()) return text
+        val sb = StringBuilder(text.length)
+        for (i in text.indices) {
+            val ch = text[i]
+            val prev = if (sb.isNotEmpty()) sb.last() else ' '
+            val next = if (i + 1 < text.length) text[i + 1] else ' '
+            val ctxCjk = isCjk(prev) || isCjk(next)
+            when (ch) {
+                ' ' -> if (!(isCjk(prev) && isCjk(next))) sb.append(ch)
+                ',' -> if (ctxCjk) sb.append('，') else sb.append(ch)
+                '.' -> if (ctxCjk && !next.isDigit()) sb.append('。') else sb.append(ch)
+                ';' -> if (ctxCjk) sb.append('；') else sb.append(ch)
+                ':' -> if (ctxCjk) sb.append('：') else sb.append(ch)
+                '?' -> if (ctxCjk) sb.append('？') else sb.append(ch)
+                '!' -> if (ctxCjk) sb.append('！') else sb.append(ch)
+                else -> sb.append(ch)
+            }
+        }
+        var out = sb.toString()
+        while (out.startsWith(" 。")) out = out.substring(2)
+        return out.trim()
     }
 
     private fun buildCopyText(text: String, translated: String): String {
