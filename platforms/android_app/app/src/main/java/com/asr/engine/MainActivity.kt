@@ -418,6 +418,10 @@ class MainActivity : ComponentActivity() {
      * 用 OPUS-MT 按 direction 逐行翻译，返回按行拼接的译文
      * 每个方向首次使用时会从 APK assets 加载对应模型（约 1~3 秒）
      */
+    /**
+     * 用 OPUS-MT 按 direction 翻译，返回译文
+     * 每个方向首次使用时会从 APK assets 加载对应模型（约 1~3 秒）
+     */
     private fun translateText(text: String, direction: String): String {
         val t0 = System.currentTimeMillis()
         val bridge: MTBridge
@@ -438,13 +442,26 @@ class MainActivity : ComponentActivity() {
         if (!ready) return ""
         android.util.Log.d("ASR_INIT", "MT ready($direction), init=${System.currentTimeMillis() - t0}ms")
         val sb = StringBuilder()
-        for (line in text.split('\n')) {
-            val s = line.trim()
-            if (s.isEmpty()) continue
-            val t = bridge.translate(s)
-            if (t.isNotEmpty()) {
-                if (sb.isNotEmpty()) sb.append('\n')
-                sb.append(t)
+        if (direction == "en-zh") {
+            // 英译中：ASR 输出是"全大写 + 可能按行断开"的英文，必须先归一化再整句翻译。
+            // 逐行翻会把句子切碎；全大写会让 SentencePiece 把单词切成碎片
+            // （HELLO→HE|L|LO、SPEECH→SP|EEC|H），译文会崩。
+            val merged = text.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
+            val input = normalizeEnglishInput(merged)
+            android.util.Log.d("ASR_INIT", "MT input(en-zh): $input")
+            if (input.isNotEmpty()) {
+                val t = bridge.translate(input)
+                if (t.isNotEmpty()) sb.append(t)
+            }
+        } else {
+            for (line in text.split('\n')) {
+                val s = line.trim()
+                if (s.isEmpty()) continue
+                val t = bridge.translate(s)
+                if (t.isNotEmpty()) {
+                    if (sb.isNotEmpty()) sb.append('\n')
+                    sb.append(t)
+                }
             }
         }
         android.util.Log.d(
@@ -453,6 +470,28 @@ class MainActivity : ComponentActivity() {
         )
         // 英译中：清理 SentencePiece 词边界留下的空格 + 标点全角化
         return if (direction == "en-zh") normalizeChinese(sb.toString()) else sb.toString()
+    }
+
+    /**
+     * 归一化 ASR 的英文输入：
+     * ASR 识别英文时输出全大写（HELLO EVERYONE ...）。OPUS-MT 词表按正常大小写训练，
+     * 全大写会导致分词碎裂、译文崩坏。只有在大写字母明显占多数时才转成"句首大写"，
+     * 正常大小写的输入（如人工文本、混合场景）原样返回不受影响。
+     */
+    private fun normalizeEnglishInput(text: String): String {
+        var upper = 0
+        var lower = 0
+        for (ch in text) {
+            if (ch in 'A'..'Z') upper++ else if (ch in 'a'..'z') lower++
+        }
+        if (upper <= lower) return text
+        val sb = StringBuilder(text.length)
+        var capNext = true
+        for (ch in text) {
+            sb.append(if (capNext) ch.uppercaseChar() else ch.lowercaseChar())
+            capNext = ch == '.' || ch == '?' || ch == '!' || ch == '\n'
+        }
+        return sb.toString()
     }
 
     private fun isCjk(c: Char): Boolean {
